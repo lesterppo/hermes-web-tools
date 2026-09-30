@@ -8,11 +8,14 @@ Examples:
   python websearch.py "GPT-5 release" --json               # structured JSON for agents
   python websearch.py "AI safety" -o results.json -q       # write file, emit pointer
   python websearch.py "site:github.com langgraph"          # operator passthrough
+  python websearch.py "AI safety" -b brave,bing             # pin ddgs backends
+  WEBSEARCH_BACKEND=brave,bing python websearch.py "AI safety"  # same via env
 """
 import os
 import sys
 import json
 import argparse
+import time
 from pathlib import Path
 
 try:
@@ -43,29 +46,40 @@ class WebSearchCLI:
 
     # ── search ─────────────────────────────────────────────
 
-    def search(self, query: str, limit: int) -> list[dict]:
+    def search(self, query: str, limit: int, backend: str) -> list[dict]:
         try:
             from ddgs import DDGS
         except ImportError:
             self.fail("DEP_MISSING", "ddgs package not installed — run: pip install ddgs")
 
         safe_limit = max(1, min(int(limit), MAX_RESULTS))
-        self.log(f"Searching: '{query}' (limit {safe_limit})")
+        self.log(f"Searching: '{query}' (limit {safe_limit}, backend {backend})")
 
-        results = []
-        try:
-            with DDGS() as client:
-                for i, hit in enumerate(client.text(query, max_results=safe_limit)):
-                    if i >= safe_limit:
-                        break
-                    results.append({
-                        "t": str(hit.get("title", "")),
-                        "u": str(hit.get("href") or hit.get("url", "")),
-                        "d": str(hit.get("body", "")),
-                        "p": i + 1,
-                    })
-        except Exception as e:
-            self.fail("SEARCH_FAILED", str(e))
+        results: list[dict] = []
+        last_err: Exception | None = None
+        for attempt in range(1, 4):
+            try:
+                with DDGS() as client:
+                    batch = []
+                    for i, hit in enumerate(client.text(query, max_results=safe_limit,
+                                                       backend=backend)):
+                        if i >= safe_limit:
+                            break
+                        batch.append({
+                            "t": str(hit.get("title", "")),
+                            "u": str(hit.get("href") or hit.get("url", "")),
+                            "d": str(hit.get("body", "")),
+                            "p": i + 1,
+                        })
+                results = batch
+                last_err = None
+                break
+            except Exception as e:
+                last_err = e
+                self.log(f"attempt {attempt}/3 failed: {e}")
+                time.sleep(2)
+        if last_err is not None:
+            self.fail("SEARCH_FAILED", str(last_err))
 
         self.log(f"Got {len(results)} results")
         return results
@@ -131,6 +145,10 @@ class WebSearchCLI:
         parser.add_argument("query", type=str, help="Search query (operators like site:, -term ok)")
         parser.add_argument("-n", "--limit", type=int, default=5,
             help="Max results (default: 5, max: 20)")
+        parser.add_argument("-b", "--backend", type=str,
+            default=os.environ.get("WEBSEARCH_BACKEND", "auto"),
+            help="ddgs backend: 'auto' (default) or comma-delimited list, "
+                 "e.g. brave,bing. Env WEBSEARCH_BACKEND overrides the default.")
         parser.add_argument("-o", "--output", type=str, metavar="FILE",
             help="Write results to FILE (stdout gets a pointer JSON)")
         parser.add_argument("--json", action="store_true",
@@ -143,7 +161,7 @@ class WebSearchCLI:
             args.quiet = True
         self.quiet = args.quiet
 
-        results = self.search(args.query, args.limit)
+        results = self.search(args.query, args.limit, args.backend)
         self.emit(results, args)
 
 

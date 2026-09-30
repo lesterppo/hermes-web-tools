@@ -12,6 +12,8 @@ import os
 import sys
 import json
 import argparse
+import ipaddress
+import socket
 from pathlib import Path
 from urllib.parse import urljoin, urlparse
 
@@ -28,6 +30,50 @@ USER_AGENT = (
     "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 "
     "(KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36"
 )
+
+
+def ssrf_reason(hostname: str) -> str | None:
+    """Return a block reason if this hostname must not be fetched (SSRF guard).
+
+    Always blocks IP literals in private/loopback/link-local ranges and
+    localhost names. With WEBTOOLS_STRICT_SSRF=1, hostnames are also
+    DNS-resolved and blocked if they point at such addresses (a literals-only
+    check is bypassed by any hostname pointing at a private IP). Strict mode
+    is opt-in because DNS-intercepting egress proxies (this sandbox included)
+    resolve every public hostname to proxy-internal addresses, which would
+    block all fetching.
+    Returns None when the host looks public; unresolvable hostnames also
+    return None — the fetch itself will then fail naturally and the page is
+    skipped.
+    """
+    if not hostname:
+        return "empty hostname"
+    host = hostname.strip().lower().rstrip(".")
+    if host in ("localhost", "0.0.0.0", "::1"):
+        return f"localhost blocked: {hostname}"
+
+    addrs: list = []
+    try:
+        addrs.append(ipaddress.ip_address(host))
+    except ValueError:
+        pass
+    strict = os.environ.get("WEBTOOLS_STRICT_SSRF", "").strip().lower() in (
+        "1", "true", "yes")
+    if not addrs and strict:
+        try:
+            for _fam, _typ, _proto, _canon, sockaddr in socket.getaddrinfo(host, None):
+                try:
+                    addrs.append(ipaddress.ip_address(sockaddr[0]))
+                except ValueError:
+                    pass
+        except Exception:
+            return None  # DNS failed — let the fetch fail naturally
+
+    for addr in addrs:
+        if (addr.is_private or addr.is_loopback or addr.is_link_local
+                or addr.is_multicast or addr.is_reserved or addr.is_unspecified):
+            return f"private/internal address blocked: {hostname} -> {addr}"
+    return None
 
 
 class WebCrawlCLI:
@@ -60,6 +106,12 @@ class WebCrawlCLI:
         if not domain:
             self.fail("BAD_URL", "URL has no hostname")
 
+        # SSRF guard on the seed domain (discovered links are same-host by
+        # construction; redirect targets are re-checked per page below)
+        reason = ssrf_reason(domain)
+        if reason:
+            self.fail("SSRF_BLOCKED", reason)
+
         self.log(f"Crawling {domain} (max {max_pages} pages)")
 
         parser = "lxml" if self._has("lxml") else "html.parser"
@@ -79,6 +131,12 @@ class WebCrawlCLI:
                 resp.raise_for_status()
             except Exception:
                 self.log(f"  skip: {url}")
+                continue
+
+            # Re-check after redirects — the final host may differ
+            reason = ssrf_reason(urlparse(str(resp.url)).hostname or "")
+            if reason:
+                self.log(f"  skip (blocked redirect target): {url}")
                 continue
 
             html = resp.text
